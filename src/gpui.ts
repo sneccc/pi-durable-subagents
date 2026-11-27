@@ -8,6 +8,8 @@ import { activity, stats, status } from './ui.ts';
 const THROTTLE_MS = 250;
 /** How soon a failed write, or a subagent that could not be followed, is tried again. */
 const RETRY_MS = 2000;
+/** How many failed tries in a row before a publishing error is shown. */
+const FAILURES_SHOWN = 3;
 
 /** The fleet summary Pi GPUI's Subagents panel lists. */
 export function fleetSummary(parentSession: string, snapshots: readonly AgentSnapshot[]) {
@@ -45,10 +47,26 @@ export function agentTranscript(snapshot: AgentSnapshot) {
   };
 }
 
-function writeJson(path: string, value: unknown) {
+/** Errors Windows gives while another process has the file open for a moment. */
+const BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+export function writeJson(path: string, value: unknown) {
   const staged = `${path}.${process.pid}.tmp`;
   writeFileSync(staged, JSON.stringify(value));
-  renameSync(staged, path); // one step: a reader never sees half a file
+  // One step: a reader never sees half a file. On Windows the rename fails
+  // while the app is reading the old file, so try again a few times (0.2 s).
+  for (let attempt = 1; ; attempt++) {
+    try {
+      renameSync(staged, path);
+      return;
+    } catch (error) {
+      if (attempt === 5 || !BUSY.has((error as NodeJS.ErrnoException).code ?? '')) {
+        rmSync(staged, { force: true });
+        throw error;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * attempt);
+    }
+  }
 }
 
 /**
@@ -75,14 +93,20 @@ export async function publishForGpui(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
 
-  // Errors are reported once per kind, not on every retry.
+  // A write that fails is retried every RETRY_MS; only one that still fails
+  // after FAILURES_SHOWN tries in a row is reported, and each kind once.
   const reported = new Set<string>();
+  const failing = new Map<string, number>();
   const report = (what: string, error: unknown) => {
+    const tries = (failing.get(what) ?? 0) + 1;
+    failing.set(what, tries);
+    if (tries < FAILURES_SHOWN) return;
     const message = error instanceof Error ? error.message : String(error);
     if (reported.has(`${what}: ${message}`)) return;
     reported.add(`${what}: ${message}`);
     runtime.reportError(new Error(`Pi GPUI publisher, ${what}: ${message}`));
   };
+  const worked = (what: string) => failing.delete(what);
 
   const flush = () => {
     timer = undefined;
@@ -98,6 +122,7 @@ export async function publishForGpui(
             agentTranscript(snapshot),
           );
         dirty.delete(id);
+        worked(`writing ${id}`);
       } catch (error) {
         report(`writing ${id}`, error);
       }
@@ -106,6 +131,7 @@ export async function publishForGpui(
       try {
         writeJson(join(folder, 'fleet.json'), fleetSummary(parentSession, [...snapshots.values()]));
         fleetDirty = false;
+        worked('writing the fleet');
       } catch (error) {
         report('writing the fleet', error);
       }
@@ -129,6 +155,7 @@ export async function publishForGpui(
       });
       if (closed) await dispose();
       else observers.set(id, dispose);
+      worked(`following ${id}`);
       return true;
     } catch (error) {
       report(`following ${id}`, error);

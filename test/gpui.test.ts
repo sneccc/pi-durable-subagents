@@ -8,7 +8,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createModels } from '@earendil-works/pi-ai';
 import { fauxProvider, fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux';
 import { openRuntime } from '../src/runtime.ts';
-import { publishForGpui } from '../src/gpui.ts';
+import { publishForGpui, writeJson } from '../src/gpui.ts';
+import { Worker } from 'node:worker_threads';
 import type { ResolvedConfiguration } from '../src/state.ts';
 
 async function until(check: () => boolean) {
@@ -155,6 +156,34 @@ test('one subagent that cannot be followed does not hide the others, and is retr
   } finally {
     await stop?.();
     await runtime.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('a published file is still replaced while a reader holds it open for a moment (Windows)', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'gpui-tests-'));
+  const path = join(directory, 'fleet.json');
+  try {
+    writeJson(path, { version: 1 });
+    // A reader in another thread, as the app is another process: it opens
+    // the file and lets go 60 ms later.
+    const reader = new Worker(
+      `const { openSync, closeSync } = require('node:fs');
+       const { parentPort, workerData } = require('node:worker_threads');
+       const fd = openSync(workerData, 'r');
+       parentPort.postMessage('open');
+       setTimeout(() => { closeSync(fd); parentPort.postMessage('closed'); }, 60);`,
+      { eval: true, workerData: path },
+    );
+    const closed = new Promise((resolve) =>
+      reader.on('message', (m) => m === 'closed' && resolve(m)),
+    );
+    await new Promise((resolve) => reader.once('message', resolve));
+    writeJson(path, { version: 2 });
+    assert.deepEqual(readJson(path), { version: 2 });
+    await closed;
+    await reader.terminate();
+  } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });
