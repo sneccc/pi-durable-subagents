@@ -60,12 +60,11 @@ export function worktreeServices(directory: string, parentSession: string) {
 
   const intentPath = (owner: string) => join(intents, `${owner}.json`);
 
-  // On Windows git prints forward slashes and node builds backslashes, and
-  // paths ignore case: compare them in one form there. Elsewhere a backslash
-  // is part of a name and case matters, so paths must match exactly.
+  // Windows: git prints forward slashes, node builds backslashes, and paths
+  // ignore case. Compare them in one form.
   const windowsForm = (value: string) => value.replace(/\\/g, '/').toLowerCase();
   const samePath = (a: string | undefined, b: string) =>
-    a !== undefined && (process.platform === 'win32' ? windowsForm(a) === windowsForm(b) : a === b);
+    a !== undefined && windowsForm(a) === windowsForm(b);
 
   const records = async (repository: string) => {
     const output = await git(repository, 'worktree', 'list', '--porcelain', '-z');
