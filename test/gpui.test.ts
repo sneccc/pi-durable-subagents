@@ -97,3 +97,64 @@ test('publishes nothing outside Pi GPUI', async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('one subagent that cannot be followed does not hide the others, and is retried', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'gpui-tests-'));
+  const out = join(directory, 'published');
+  const faux = fauxProvider({ tokensPerSecond: 2000 });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses(Array.from({ length: 6 }, (_, i) => fauxAssistantMessage(`ANSWER ${i}`)));
+  const runtime = await openRuntime({ directory, models, parentSession: 'p' });
+  // The first three looks at agent 0 fail (as a busy database would); later ones work.
+  let failures = 0;
+  const flaky = {
+    ...runtime,
+    reportError: () => {},
+    async get(id: string) {
+      if (id === 'tool:call/0' && failures++ < 3) throw new Error('database is locked');
+      return runtime.get(id);
+    },
+  } as typeof runtime;
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    const configuration: ResolvedConfiguration = {
+      role: 'Explore',
+      model: { provider: 'faux', modelId: 'faux-1' },
+      thinking: 'off',
+      tools: [],
+      instructions: 't',
+      cwd: directory,
+      project: directory,
+      isolation: 'off',
+      history: '',
+    };
+    for (let i = 0; i < 6; i++) {
+      await runtime.start({
+        requestId: `tool:call/${i}`,
+        name: `agent-${i}`,
+        description: 'd',
+        configuration,
+        message: 'go',
+        background: true,
+      });
+    }
+    // All finished: no more fleet changes will come to trigger a new attempt.
+    await delay(1500);
+    stop = await publishForGpui(flaky, 'p', out);
+    const fleet = () => readJson(join(out, 'p', 'fleet.json'))?.agents ?? [];
+    await until(() => fleet().length >= 5);
+    assert.ok(failures >= 1, 'agent 0 failed');
+    await until(() => fleet().length === 6);
+    assert.deepEqual(
+      fleet()
+        .map((agent: { name: string }) => agent.name)
+        .sort(),
+      [0, 1, 2, 3, 4, 5].map((i) => `agent-${i}`),
+    );
+  } finally {
+    await stop?.();
+    await runtime.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
