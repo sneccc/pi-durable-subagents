@@ -60,6 +60,10 @@ export function worktreeServices(directory: string, parentSession: string) {
 
   const intentPath = (owner: string) => join(intents, `${owner}.json`);
 
+  // Windows fix: git prints forward slashes, node builds backslashes. Compare in one form.
+  const slashes = (value: string) => value.split(String.fromCharCode(92)).join('/').toLowerCase();
+  const samePath = (a: string | undefined, b: string) => a !== undefined && slashes(a) === slashes(b);
+
   const records = async (repository: string) => {
     const output = await git(repository, 'worktree', 'list', '--porcelain', '-z');
 
@@ -110,7 +114,7 @@ export function worktreeServices(directory: string, parentSession: string) {
       );
 
     const entry = (await records(worktree.repository)).find(
-      (entry) => entry.path === worktree.path,
+      (entry) => samePath(entry.path, worktree.path),
     );
 
     if (!entry || entry.branch !== `refs/heads/${worktree.branch}`)
@@ -196,7 +200,7 @@ export function worktreeServices(directory: string, parentSession: string) {
 
     const entries = await records(worktree.repository);
 
-    if (entries.some((entry) => entry.path === worktree.path)) {
+    if (entries.some((entry) => samePath(entry.path, worktree.path))) {
       await verify(worktree);
       await recordCreation();
 
