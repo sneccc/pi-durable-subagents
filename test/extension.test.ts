@@ -1128,3 +1128,59 @@ test('reports that finish while the parent is busy reach it as one message, one 
     await f.cleanup();
   }
 });
+
+test('a result fetched with get_subagent_result is not announced again', async () => {
+  const f = await fixture();
+
+  try {
+    let reports = 0;
+    f.runtime.session.subscribe((event) => {
+      if (
+        event.type === 'message_end' &&
+        event.message.role === 'custom' &&
+        event.message.customType === 'durable-subagent-result'
+      )
+        reports++;
+    });
+    f.faux.setResponses(
+      Array.from({ length: 20 }, () => async (request) => {
+        const text = JSON.stringify(
+          request.messages.findLast((message) => message.role !== 'system'),
+        );
+
+        if (JSON.stringify(request.messages).includes('Complete the assigned task.'))
+          return fauxAssistantMessage('the child answer');
+
+        if (text.includes('Start one'))
+          return fauxAssistantMessage(
+            fauxToolCall('Agent', { prompt: 'child task', description: 'child', name: 'fetched' }),
+            { stopReason: 'toolUse' },
+          );
+
+        if (text.includes('Started fetched') || text.includes('fetched'))
+          if (!text.includes('the child answer'))
+            return fauxAssistantMessage(
+              fauxToolCall('get_subagent_result', { agent_id: 'fetched', wait: true }),
+              {
+                stopReason: 'toolUse',
+              },
+            );
+
+        return fauxAssistantMessage('got it');
+      }),
+    );
+    await f.runtime.session.prompt('Start one');
+    await until(() => !f.runtime.session.isStreaming);
+    await delay(1500);
+    const fetched = f.runtime.session.messages.some(
+      (message) =>
+        message.role === 'toolResult' &&
+        JSON.stringify(message.content).includes('the child answer'),
+    );
+    assert.ok(fetched, 'the parent fetched the result');
+    assert.equal(reports, 0, 'no notice for a fetched result');
+    assert.deepEqual(f.errors, []);
+  } finally {
+    await f.cleanup();
+  }
+});

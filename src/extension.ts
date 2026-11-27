@@ -541,6 +541,10 @@ export default function durableSubagents(pi: ExtensionAPI) {
           details: { agent_id: agent.id, status: 'running' },
         };
       const result = response(agent.result ?? { status: 'failed', text: 'No saved result' }, agent);
+      // The parent has the result now: no completion notice for it.
+      for (const report of Object.values((await active.snapshot())?.outbox ?? {}))
+        if (report.agentId === agent.id && report.state === 'pending')
+          await active.acknowledge(report.id);
 
       if (args.verbose)
         result.content.push({
