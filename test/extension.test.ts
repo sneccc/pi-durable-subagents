@@ -1056,3 +1056,75 @@ test('/agents model and thinking set session defaults, persist with --save, and 
     await f.cleanup();
   }
 });
+
+test('reports that finish while the parent is busy reach it as one message, one turn', async () => {
+  const f = await fixture();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started = 0;
+
+  try {
+    const reports: string[] = [];
+    f.runtime.session.subscribe((event) => {
+      if (
+        event.type === 'message_end' &&
+        event.message.role === 'custom' &&
+        event.message.customType === 'durable-subagent-result'
+      )
+        reports.push(JSON.stringify(event.message.content));
+    });
+    let parentTurns = 0;
+    f.faux.setResponses(
+      Array.from({ length: 30 }, () => async (request) => {
+        const text = JSON.stringify(
+          request.messages.findLast((message) => message.role !== 'system'),
+        );
+
+        if (JSON.stringify(request.messages).includes('Complete the assigned task.')) {
+          started++;
+          await held;
+
+          return fauxAssistantMessage(`answer from ${text.match(/task (\d)/)?.[1]}`);
+        }
+
+        parentTurns++;
+
+        if (text.includes('Start five'))
+          return fauxAssistantMessage(
+            [0, 1, 2, 3, 4].map((i) =>
+              fauxToolCall('Agent', {
+                prompt: `child task ${i}`,
+                description: `child ${i}`,
+                name: `child-${i}`,
+              }),
+            ),
+            { stopReason: 'toolUse' },
+          );
+
+        if (text.includes('Busy parent')) {
+          release();
+          await delay(300);
+
+          return fauxAssistantMessage('busy turn finished');
+        }
+
+        return fauxAssistantMessage('parent acknowledged');
+      }),
+    );
+    await f.runtime.session.prompt('Start five');
+    await until(() => started === 5);
+    parentTurns = 0;
+    await f.runtime.session.prompt('Busy parent');
+    await until(() => reports.length >= 1 && !f.runtime.session.isStreaming);
+    await delay(1000);
+    assert.equal(reports.length, 1, 'one message for the five reports');
+    for (const i of [0, 1, 2, 3, 4]) assert.match(reports[0]!, new RegExp(`child-${i}`));
+    assert.equal(parentTurns, 2, 'the busy turn and one turn for the reports');
+    assert.deepEqual(f.errors, []);
+  } finally {
+    release?.();
+    await f.cleanup();
+  }
+});

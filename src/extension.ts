@@ -32,7 +32,13 @@ import { createFleetUI, type FleetUI } from './ui.ts';
 import { publishForGpui } from './gpui.ts';
 import type { AgentRecord, Result } from './state.ts';
 
-const reportDetails = Type.Object({ reportId: Type.String() });
+const reportDetails = Type.Object({
+  reportId: Type.String(),
+  reportIds: Type.Optional(Type.Array(Type.String())),
+});
+
+/** How long delivery waits after a change, so near-simultaneous reports go out together. */
+const REPORT_PAUSE_MS = 500;
 
 const steerCall = Type.Object({ agent_id: Type.String() });
 
@@ -49,7 +55,9 @@ function reportIds(ctx: ExtensionContext): Set<string> {
     if (entry.type !== 'custom_message' || entry.customType !== 'durable-subagent-result') continue;
     const details: unknown = entry.details;
 
-    if (Check(reportDetails, details)) ids.add(details.reportId);
+    if (!Check(reportDetails, details)) continue;
+    ids.add(details.reportId);
+    for (const id of details.reportIds ?? []) ids.add(id);
   }
 
   return ids;
@@ -151,20 +159,32 @@ export default function durableSubagents(pi: ExtensionAPI) {
       const active = runtime;
       delivery = reportDelivery(active, {
         seen: () => reportIds(ctx),
-        send: (report, name) => {
-          const worktree = report.worktree
-            ? `\nWorktree retained: ${report.worktree.path}\nBranch: ${report.worktree.branch}\nBase: ${report.worktree.baseCommit}\nChanged files:\n${report.changedFiles?.slice(0, 1000) || 'none'}`
-            : '';
+        busy: () => !ctx.isIdle(),
+        send: (reports) => {
+          // One message for all reports that are ready, so the parent spends
+          // one turn on them; long answers are cut so the batch stays small.
+          const limit =
+            reports.length === 1 ? 4000 : Math.max(600, Math.floor(16000 / reports.length));
+          const content = reports
+            .map(({ report, name }) => {
+              const worktree = report.worktree
+                ? `\nWorktree retained: ${report.worktree.path}\nBranch: ${report.worktree.branch}\nBase: ${report.worktree.baseCommit}\nChanged files:\n${report.changedFiles?.slice(0, 1000) || 'none'}`
+                : '';
+
+              return `[subagent ${name} ${report.result.status}; report ${report.id}]\n${report.result.text.slice(0, limit)}${report.result.text.length > limit ? '\nFull answer is available with get_subagent_result or /agents.' : ''}${worktree}`;
+            })
+            .join('\n\n');
 
           pi.sendMessage(
             {
               customType: 'durable-subagent-result',
-              content: `[subagent ${name} ${report.result.status}; report ${report.id}]\n${report.result.text.slice(0, 4000)}${report.result.text.length > 4000 ? '\nFull answer is available with get_subagent_result or /agents.' : ''}${worktree}`,
+              content,
               display: true,
               details: {
-                reportId: report.id,
-                agentId: report.agentId,
-                status: report.result.status,
+                reportId: reports[0]!.report.id,
+                reportIds: reports.map(({ report }) => report.id),
+                agentId: reports[0]!.report.agentId,
+                status: reports[0]!.report.result.status,
               },
             },
             { triggerTurn: true, deliverAs: 'followUp' },
@@ -172,11 +192,24 @@ export default function durableSubagents(pi: ExtensionAPI) {
         },
       });
       const currentDelivery = delivery;
+      // Subagents that finish close together are delivered together.
+      let pause: ReturnType<typeof setTimeout> | undefined;
       unsubscribe = await active.subscribe(() => {
-        void currentDelivery
-          .flush()
-          .catch((error) => failures(error instanceof Error ? error.message : String(error), ctx));
+        if (pause) return;
+        pause = setTimeout(() => {
+          pause = undefined;
+          void currentDelivery
+            .flush()
+            .catch((error) =>
+              failures(error instanceof Error ? error.message : String(error), ctx),
+            );
+        }, REPORT_PAUSE_MS);
       });
+      const stopSubscription = unsubscribe;
+      unsubscribe = () => {
+        if (pause) clearTimeout(pause);
+        stopSubscription();
+      };
 
       if (ctx.mode === 'tui') ui = await createFleetUI(active, ctx);
       // Pi GPUI (RPC mode) shows the fleet in its own panel.

@@ -333,10 +333,12 @@ test('background success and failure outbox, busy-parent queuing, reconciliation
 
     const parent = {
       seen: () => seen,
-      send: (report: { id: string }) => {
-        queued.push(report.id);
+      send: (reports: { report: { id: string } }[]) => {
+        for (const { report } of reports) {
+          queued.push(report.id);
 
-        if (idle) seen.add(report.id);
+          if (idle) seen.add(report.id);
+        }
       },
     };
 
