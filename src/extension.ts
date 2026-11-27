@@ -29,6 +29,7 @@ import {
 } from './settings.ts';
 import { worktreeServices } from './worktrees.ts';
 import { createFleetUI, type FleetUI } from './ui.ts';
+import { publishForGpui } from './gpui.ts';
 import type { AgentRecord, Result } from './state.ts';
 
 const reportDetails = Type.Object({ reportId: Type.String() });
@@ -107,6 +108,7 @@ export default function durableSubagents(pi: ExtensionAPI) {
   let ui: FleetUI | undefined;
   let delivery: ReturnType<typeof reportDelivery> | undefined;
   let unsubscribe: (() => void) | undefined;
+  let stopPublishing: (() => Promise<void>) | undefined;
   let initializing: Promise<void> | undefined;
   let allowWriteChildren = false;
   let sessionSettings: SettingsEntry = {};
@@ -121,6 +123,8 @@ export default function durableSubagents(pi: ExtensionAPI) {
     unsubscribe = undefined;
 
     try {
+      await stopPublishing?.();
+      stopPublishing = undefined;
       await ui?.dispose();
       ui = undefined;
       await delivery?.close();
@@ -175,6 +179,8 @@ export default function durableSubagents(pi: ExtensionAPI) {
       });
 
       if (ctx.mode === 'tui') ui = await createFleetUI(active, ctx);
+      // Pi GPUI (RPC mode) shows the fleet in its own panel.
+      stopPublishing = await publishForGpui(active, ctx.sessionManager.getSessionId());
       await currentDelivery.flush();
     })();
 
